@@ -1,0 +1,27 @@
+name: Build LDProbe iOS15 IPA
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build unsigned
+        run: |
+          xcodebuild -project poc/LDProbe.xcodeproj -target LDProbe -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO IPHONEOS_DEPLOYMENT_TARGET=15.0
+      - name: Package IPA
+        run: |
+          APP=$(find build -name 'LDProbe.app' -type d | head -1)
+          echo "APP=$APP"
+          plutil -p "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist"
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry LDProbe-iOS15.ipa Payload
+          ls -lh LDProbe-iOS15.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LDProbe-iOS15-ipa
+          path: LDProbe-iOS15.ipa
