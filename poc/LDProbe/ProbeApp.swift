@@ -1322,7 +1322,7 @@ extension S2Conn {
         }
         var status = SSLHandshake(ctx)
         var rounds = 0
-        while status == errSSLServerAuthCompleted || status == errSSLWouldBlock {
+        while status == OSStatus(-9841) || status == errSSLWouldBlock {
             rounds += 1
             if rounds > 200 { throw Stage2Error.msg("TLS handshake loop") }
             if status == errSSLWouldBlock { usleep(20000) }
