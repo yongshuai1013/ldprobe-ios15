@@ -1,6 +1,9 @@
+import Compression
 import Darwin
 import Foundation
+import Security
 import UIKit
+import UniformTypeIdentifiers
 
 // MARK: - Logging
 
@@ -990,7 +993,10 @@ final class ProbeViewController: UIViewController {
         super.viewDidLoad()
         title = "Lockdown Probe"
         view.backgroundColor = .systemBackground
-        navigationItem.leftBarButtonItem = rerunButton
+        let pairButton = UIBarButtonItem(title: "Pairing", style: .plain, target: self, action: #selector(handleImportPairing))
+        let ipaButton = UIBarButtonItem(title: "IPA", style: .plain, target: self, action: #selector(handleImportIPA))
+        let installButton = UIBarButtonItem(title: "Install", style: .plain, target: self, action: #selector(handleInstallStage2))
+        navigationItem.leftBarButtonItems = [rerunButton, pairButton, ipaButton, installButton]
         navigationItem.rightBarButtonItems = [shareButton, copyButton]
 
         let textView = UITextView()
@@ -1070,5 +1076,560 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             runProbes()
         }
         return true
+    }
+}
+
+// MARK: - Stage 2: lockdown install over mapped loopback
+
+enum Stage2Error: Error, CustomStringConvertible {
+    case msg(String)
+    var description: String { if case let .msg(s) = self { return s }; return "?" }
+}
+func s2log(_ s: String) { ProbeLog.shared.log("S2 \(s)") }
+
+struct Pairing {
+    let hostID: String
+    let systemBUID: String
+    let hostCertDER: Data
+    let rootCertDER: Data?
+    let hostKeyPKCS8: Data
+}
+
+func pemDER(_ data: Data) -> Data? {
+    guard let text = String(data: data, encoding: .utf8) else { return data }
+    let lines = text.split(separator: "\n").map(String.init)
+        .filter { !$0.hasPrefix("-----") && !$0.contains(":") }
+    return Data(base64Encoded: lines.joined())
+}
+
+func loadPairing(_ url: URL) throws -> Pairing {
+    let raw = try Data(contentsOf: url)
+    guard let dict = try PropertyListSerialization.propertyList(from: raw, format: nil) as? [String: Any],
+          let hostID = dict["HostID"] as? String,
+          let buid = dict["SystemBUID"] as? String,
+          let hostCert = dict["HostCertificate"] as? Data,
+          let hostKey = dict["HostPrivateKey"] as? Data,
+          let certDER = pemDER(hostCert), let keyDER = pemDER(hostKey)
+    else { throw Stage2Error.msg("pairing plist missing HostID/SystemBUID/HostCertificate/HostPrivateKey") }
+    let rootDER = (dict["RootCertificate"] as? Data).flatMap(pemDER)
+    return Pairing(hostID: hostID, systemBUID: buid, hostCertDER: certDER,
+                   rootCertDER: rootDER, hostKeyPKCS8: keyDER)
+}
+
+// Minimal DER reader: returns (tag, contentRange, totalLength)
+func derRead(_ d: Data, _ off: Int) -> (UInt8, Range<Int>, Int)? {
+    guard off + 2 <= d.count else { return nil }
+    let tag = d[off]
+    var pos = off + 1
+    var len = Int(d[pos]); pos += 1
+    if len & 0x80 != 0 {
+        let n = len & 0x7f
+        guard n > 0, n <= 4, pos + n <= d.count else { return nil }
+        len = 0
+        for i in 0..<n { len = (len << 8) | Int(d[pos + i]) }
+        pos += n
+    }
+    guard pos + len <= d.count else { return nil }
+    return (tag, pos..<(pos + len), pos + len - off)
+}
+
+func pkcs1FromPKCS8(_ d: Data) -> Data? {
+    guard let outer = derRead(d, 0), outer.0 == 0x30 else { return nil }
+    var pos = outer.1.lowerBound
+    guard let version = derRead(d, pos) else { return nil }
+    pos += version.2
+    guard let alg = derRead(d, pos) else { return nil }
+    pos += alg.2
+    guard let oct = derRead(d, pos), oct.0 == 0x04 else { return nil }
+    return d.subdata(in: oct.1)
+}
+
+func makeIdentity(_ p: Pairing) throws -> SecIdentity {
+    guard let cert = SecCertificateCreateWithData(nil, p.hostCertDER as CFData) else {
+        throw Stage2Error.msg("SecCertificateCreateWithData failed")
+    }
+    guard let pkcs1 = pkcs1FromPKCS8(p.hostKeyPKCS8) else {
+        throw Stage2Error.msg("cannot extract PKCS1 key from PKCS8")
+    }
+    let attrs: [String: Any] = [
+        kSecAttrKeyType as String: kSecAttrKeyTypeRSA,
+        kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
+        kSecAttrKeySizeInBits as String: 2048,
+    ]
+    var cfErr: Unmanaged<CFError>?
+    guard let key = SecKeyCreateWithData(pkcs1 as CFData, attrs as CFDictionary, &cfErr) else {
+        throw Stage2Error.msg("SecKeyCreateWithData failed \(String(describing: cfErr?.takeRetainedValue()))")
+    }
+    // Private but long-standing: SecIdentityCreateWithCertificate
+    typealias Fn = @convention(c) (CFAllocator?, SecCertificate, SecKey,
+        UnsafeMutablePointer<SecIdentity?>) -> OSStatus
+    if let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "SecIdentityCreateWithCertificate") {
+        let fn = unsafeBitCast(sym, to: Fn.self)
+        var identity: SecIdentity?
+        let status = fn(nil, cert, key, &identity)
+        if status == errSecSuccess, let identity {
+            s2log("identity via SecIdentityCreateWithCertificate")
+            return identity
+        }
+        s2log("SecIdentityCreateWithCertificate status=\(status), trying PKCS12")
+    } else {
+        s2log("SecIdentityCreateWithCertificate symbol missing, trying PKCS12")
+    }
+    return try identityViaPKCS12(p)
+}
+
+func derTLV(_ tag: UInt8, _ content: Data) -> Data {
+    var out = Data([tag])
+    let len = content.count
+    if len < 128 {
+        out.append(UInt8(len))
+    } else {
+        var tmp: [UInt8] = []
+        var v = len
+        while v > 0 { tmp.insert(UInt8(v & 0xff), at: 0); v >>= 8 }
+        out.append(UInt8(0x80 | tmp.count))
+        out.append(contentsOf: tmp)
+    }
+    out.append(content)
+    return out
+}
+func derOID(_ bytes: [UInt8]) -> Data { derTLV(0x06, Data(bytes)) }
+func derSeq(_ parts: [Data]) -> Data { derTLV(0x30, parts.reduce(Data(), +)) }
+func derCtx0(_ inner: Data) -> Data { derTLV(0xa0, inner) }
+
+func identityViaPKCS12(_ p: Pairing) throws -> SecIdentity {
+    // OIDs: data 1.2.840.113549.1.7.1, keyBag .12.10.1.1,
+    // certBag .12.10.1.3, x509 cert .9.22.1 (all under 1.2.840.113549)
+    let oidData = derOID([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01])
+    let oidKeyBag = derOID([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x0a, 0x01, 0x01])
+    let oidCertBag = derOID([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x0a, 0x01, 0x03])
+    let oidX509 = derOID([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x16, 0x01])
+    let keyBag = derSeq([oidKeyBag, derCtx0(p.hostKeyPKCS8)])
+    let certBagInner = derSeq([oidX509, derCtx0(derTLV(0x04, p.hostCertDER))])
+    let certBag = derSeq([oidCertBag, derCtx0(certBagInner)])
+    let safeContents = derSeq([keyBag, certBag])
+    let contentInfo = derSeq([oidData, derCtx0(derTLV(0x04, safeContents))])
+    let authSafe = derSeq([contentInfo])
+    let pfx = derSeq([
+        derTLV(0x02, Data([3])),
+        derSeq([oidData, derCtx0(derTLV(0x04, authSafe))]),
+    ])
+    let options: [String: Any] = [kSecImportExportPassphrase as String: ""]
+    var items: CFArray?
+    let status = SecPKCS12Import(pfx as CFData, options as CFDictionary, &items)
+    guard status == errSecSuccess, let list = items as? [[String: Any]],
+          let identity = list.first?[kSecImportItemIdentity as String]
+    else { throw Stage2Error.msg("SecPKCS12Import status=\(status)") }
+    s2log("identity via PKCS12 import")
+    return identity as! SecIdentity
+}
+
+final class S2Conn {
+    let fd: Int32
+    var ssl: SSLContext?
+    init(fd: Int32) { self.fd = fd }
+    deinit { close(fd) }
+
+    func writeAll(_ data: Data) throws {
+        if let ssl {
+            var offset = 0
+            while offset < data.count {
+                var processed = 0
+                let status = data.withUnsafeBytes { raw -> OSStatus in
+                    SSLWrite(ssl, raw.baseAddress!.advanced(by: offset),
+                             data.count - offset, &processed)
+                }
+                if status != errSecSuccess && status != errSSLWouldBlock {
+                    throw Stage2Error.msg("SSLWrite status=\(status)")
+                }
+                offset += processed
+                if processed == 0 && status == errSSLWouldBlock { usleep(20000) }
+            }
+            return
+        }
+        var offset = 0
+        while offset < data.count {
+            let n = data.withUnsafeBytes { raw in
+                Darwin.send(fd, raw.baseAddress!.advanced(by: offset), data.count - offset, 0)
+            }
+            if n > 0 { offset += n; continue }
+            if errno == EINTR { continue }
+            throw Stage2Error.msg("send errno=\(errno)")
+        }
+    }
+
+    func readExact(_ count: Int) throws -> Data {
+        var out = Data()
+        var buf = [UInt8](repeating: 0, count: 65536)
+        while out.count < count {
+            let want = min(buf.count, count - out.count)
+            if let ssl {
+                var processed = 0
+                let status = SSLRead(ssl, &buf, want, &processed)
+                if processed > 0 { out.append(contentsOf: buf[0..<processed]); continue }
+                if status == errSSLWouldBlock { usleep(20000); continue }
+                throw Stage2Error.msg("SSLRead status=\(status) got=\(out.count)/\(count)")
+            }
+            let n = recv(fd, &buf, want, 0)
+            if n > 0 { out.append(contentsOf: buf[0..<n]); continue }
+            if n == 0 { throw Stage2Error.msg("EOF got=\(out.count)/\(count)") }
+            if errno == EINTR { continue }
+            throw Stage2Error.msg("recv errno=\(errno) got=\(out.count)/\(count)")
+        }
+        return out
+    }
+}
+
+private let s2SSLRead: SSLReadFunc = { refcon, data, length in
+    let fd = Int32(Int(bitPattern: refcon))
+    let want = length.pointee
+    let n = recv(fd, data, want, 0)
+    if n > 0 {
+        length.pointee = n
+        return n == want ? errSecSuccess : errSSLWouldBlock
+    }
+    length.pointee = 0
+    if n == 0 { return errSSLClosedGraceful }
+    return errno == EAGAIN || errno == EWOULDBLOCK ? errSSLWouldBlock : errSSLClosedAbort
+}
+private let s2SSLWrite: SSLWriteFunc = { refcon, data, length in
+    let fd = Int32(Int(bitPattern: refcon))
+    let want = length.pointee
+    let n = Darwin.send(fd, data, want, 0)
+    if n > 0 {
+        length.pointee = n
+        return n == want ? errSecSuccess : errSSLWouldBlock
+    }
+    length.pointee = 0
+    return errno == EAGAIN || errno == EWOULDBLOCK ? errSSLWouldBlock : errSSLClosedAbort
+}
+
+extension S2Conn {
+    func startTLS(identity: SecIdentity, rootCertDER: Data?) throws {
+        guard let ctx = SSLCreateContext(nil, .clientSide, .streamType) else {
+            throw Stage2Error.msg("SSLCreateContext nil")
+        }
+        SSLSetIOFuncs(ctx, s2SSLRead, s2SSLWrite)
+        SSLSetConnection(ctx, UnsafeMutableRawPointer(bitPattern: Int(fd)))
+        SSLSetSessionOption(ctx, .breakOnServerAuth, true)
+        var certs: [Any] = [identity]
+        if let rootCertDER, let root = SecCertificateCreateWithData(nil, rootCertDER as CFData) {
+            certs.append(root)
+        }
+        let setStatus = SSLSetCertificate(ctx, certs as CFArray)
+        if setStatus != errSecSuccess {
+            throw Stage2Error.msg("SSLSetCertificate status=\(setStatus)")
+        }
+        var status = SSLHandshake(ctx)
+        var rounds = 0
+        while status == errSSLServerAuthCompleted || status == errSSLWouldBlock {
+            rounds += 1
+            if rounds > 200 { throw Stage2Error.msg("TLS handshake loop") }
+            if status == errSSLWouldBlock { usleep(20000) }
+            status = SSLHandshake(ctx)
+        }
+        guard status == errSecSuccess else {
+            throw Stage2Error.msg("TLS handshake status=\(status)")
+        }
+        ssl = ctx
+        s2log("TLS handshake OK")
+    }
+}
+
+func s2Connect(port: UInt16) throws -> S2Conn {
+    let en0 = readInterfaces().first {
+        $0.family == AF_INET && $0.name == "en0" && $0.isUp
+    }
+    guard let en0 else { throw Stage2Error.msg("no en0 IPv4 (Wi-Fi off?)") }
+    let fd = socket(AF_INET6, SOCK_STREAM, 0)
+    guard fd >= 0 else { throw Stage2Error.msg("socket errno=\(errno)") }
+    var noSig: Int32 = 1
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSig, socklen_t(MemoryLayout<Int32>.size))
+    var v6only: Int32 = 0
+    setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, socklen_t(MemoryLayout<Int32>.size))
+    var index = if_nametoindex("lo0")
+    setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &index, socklen_t(MemoryLayout<UInt32>.size))
+    var tv = timeval(tv_sec: 15, tv_usec: 0)
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    var addr = sockaddr_in6()
+    addr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+    addr.sin6_family = sa_family_t(AF_INET6)
+    addr.sin6_port = port.bigEndian
+    let dest = "::ffff:\(en0.ip)"
+    guard dest.withCString({ inet_pton(AF_INET6, $0, &addr.sin6_addr) }) == 1 else {
+        close(fd); throw Stage2Error.msg("bad dest \(dest)")
+    }
+    let rc = withUnsafePointer(to: &addr) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+        }
+    }
+    guard rc == 0 else {
+        let e = errno; close(fd)
+        throw Stage2Error.msg("connect \(dest):\(port) errno=\(e)")
+    }
+    s2log("connected \(dest):\(port) via lo0")
+    return S2Conn(fd: fd)
+}
+
+func s2SendPlist(_ conn: S2Conn, _ dict: [String: Any]) throws {
+    let body = try PropertyListSerialization.data(
+        fromPropertyList: dict, format: .xml, options: 0)
+    var len = UInt32(body.count).bigEndian
+    var frame = Data(bytes: &len, count: 4)
+    frame.append(body)
+    try conn.writeAll(frame)
+}
+
+func s2ReadPlist(_ conn: S2Conn) throws -> [String: Any] {
+    let head = try conn.readExact(4)
+    let len = head.withUnsafeBytes { Int(UInt32(bigEndian: $0.loadUnaligned(as: UInt32.self))) }
+    guard len > 0, len < 16_777_216 else { throw Stage2Error.msg("plist len=\(len)") }
+    let body = try conn.readExact(len)
+    guard let dict = try PropertyListSerialization.propertyList(from: body, format: nil)
+        as? [String: Any]
+    else { throw Stage2Error.msg("plist not dict") }
+    return dict
+}
+
+final class S2Lockdown {
+    let conn: S2Conn
+    let pairing: Pairing
+    let identity: SecIdentity
+    init(pairing: Pairing) throws {
+        self.pairing = pairing
+        self.identity = try makeIdentity(pairing)
+        self.conn = try s2Connect(port: 62078)
+        try s2SendPlist(conn, ["Request": "QueryType", "Label": "LDProbe"])
+        let qt = try s2ReadPlist(conn)
+        s2log("QueryType -> \(qt["Type"] ?? qt)")
+        try s2SendPlist(conn, [
+            "Request": "StartSession", "Label": "LDProbe",
+            "HostID": pairing.hostID, "SystemBUID": pairing.systemBUID,
+        ])
+        let resp = try s2ReadPlist(conn)
+        if let err = resp["Error"] { throw Stage2Error.msg("StartSession Error=\(err)") }
+        guard (resp["EnableSessionSSL"] as? Bool) == true else {
+            throw Stage2Error.msg("StartSession no EnableSessionSSL: \(resp)")
+        }
+        s2log("StartSession OK, upgrading TLS")
+        try conn.startTLS(identity: identity, rootCertDER: pairing.rootCertDER)
+    }
+
+    func startService(_ name: String) throws -> S2Conn {
+        try s2SendPlist(conn, ["Request": "StartService", "Service": name, "Label": "LDProbe"])
+        let resp = try s2ReadPlist(conn)
+        if let err = resp["Error"] { throw Stage2Error.msg("StartService \(name) Error=\(err)") }
+        guard let port = (resp["Port"] as? NSNumber)?.uint16Value else {
+            throw Stage2Error.msg("StartService \(name) no Port: \(resp)")
+        }
+        let ssl = (resp["EnableServiceSSL"] as? Bool) ?? false
+        s2log("StartService \(name) port=\(port) ssl=\(ssl)")
+        let svc = try s2Connect(port: port)
+        if ssl { try svc.startTLS(identity: identity, rootCertDER: pairing.rootCertDER) }
+        return svc
+    }
+}
+
+final class S2AFC {
+    let conn: S2Conn
+    var packetNum: UInt64 = 0
+    init(_ conn: S2Conn) { self.conn = conn }
+
+    @discardableResult
+    func packet(op: UInt64, headerPayload: Data, payload: Data = Data()) throws
+        -> (op: UInt64, headerPayload: Data, payload: Data)
+    {
+        packetNum += 1
+        var head = Data()
+        for v in [UInt64(0x4141_504c_3641_4643),
+                  UInt64(40 + headerPayload.count + payload.count),
+                  UInt64(40 + headerPayload.count), packetNum, op] {
+            var le = v.littleEndian
+            head.append(Data(bytes: &le, count: 8))
+        }
+        try conn.writeAll(head + headerPayload + payload)
+        let rhead = try conn.readExact(40)
+        func u64(_ off: Int) -> UInt64 {
+            rhead.withUnsafeBytes {
+                UInt64(littleEndian: $0.loadUnaligned(fromByteOffset: off, as: UInt64.self))
+            }
+        }
+        guard u64(0) == 0x4141_504c_3641_4643 else {
+            throw Stage2Error.msg("AFC bad magic")
+        }
+        let entire = Int(u64(8)), headerLen = Int(u64(16)), rop = u64(32)
+        guard entire >= headerLen, headerLen >= 40, entire < 67_108_864 else {
+            throw Stage2Error.msg("AFC bad lengths entire=\(entire) header=\(headerLen)")
+        }
+        let rhp = try conn.readExact(headerLen - 40)
+        let rpay = try conn.readExact(entire - headerLen)
+        if rop == 1 { // Status
+            let code = rhp.count >= 8 ? rhp.withUnsafeBytes {
+                UInt64(littleEndian: $0.loadUnaligned(as: UInt64.self))
+            } : 0
+            if code != 0 { throw Stage2Error.msg("AFC status=\(code) op=\(op)") }
+        }
+        return (rop, rhp, rpay)
+    }
+
+    func upload(_ data: Data, to path: String) throws {
+        _ = try? packet(op: 9, headerPayload: Data("PublicStaging".utf8)) // MakeDir
+        var openPayload = Data()
+        var mode = UInt64(3).littleEndian // WrOnly
+        openPayload.append(Data(bytes: &mode, count: 8))
+        openPayload.append(Data(path.utf8))
+        let opened = try packet(op: 13, headerPayload: openPayload) // FileOpen
+        guard opened.headerPayload.count >= 8 else {
+            throw Stage2Error.msg("AFC FileOpen no fd")
+        }
+        let fd = opened.headerPayload.withUnsafeBytes {
+            UInt64(littleEndian: $0.loadUnaligned(as: UInt64.self))
+        }
+        s2log("AFC open \(path) fd=\(fd) bytes=\(data.count)")
+        var fdLE = fd.littleEndian
+        let fdData = Data(bytes: &fdLE, count: 8)
+        var offset = 0
+        while offset < data.count {
+            let chunk = data.subdata(in: offset..<min(offset + 1_048_576, data.count))
+            _ = try packet(op: 16, headerPayload: fdData, payload: chunk) // Write
+            offset += chunk.count
+            s2log("AFC uploaded \(offset)/\(data.count)")
+        }
+        _ = try packet(op: 20, headerPayload: fdData) // FileClose
+        s2log("AFC upload complete")
+    }
+}
+
+func ipaBundleID(_ ipa: Data) -> String? {
+    // Scan local file headers for Payload/<App>.app/Info.plist
+    var pos = 0
+    while pos + 30 <= ipa.count {
+        let sig = ipa.withUnsafeBytes {
+            $0.loadUnaligned(fromByteOffset: pos, as: UInt32.self)
+        }
+        guard sig == 0x0403_4b50 else { break }
+        func u16(_ o: Int) -> Int {
+            ipa.withUnsafeBytes { Int($0.loadUnaligned(fromByteOffset: pos + o, as: UInt16.self)) }
+        }
+        func u32(_ o: Int) -> Int {
+            ipa.withUnsafeBytes { Int($0.loadUnaligned(fromByteOffset: pos + o, as: UInt32.self)) }
+        }
+        let method = u16(8), compSize = u32(18)
+        let nameLen = u16(26), extraLen = u16(28)
+        let nameStart = pos + 30
+        guard nameStart + nameLen <= ipa.count else { break }
+        let name = String(data: ipa.subdata(in: nameStart..<(nameStart + nameLen)),
+                          encoding: .utf8) ?? ""
+        let dataStart = nameStart + nameLen + extraLen
+        let parts = name.split(separator: "/")
+        if parts.count == 3, parts[0] == "Payload", parts[2] == "Info.plist",
+           compSize > 0, dataStart + compSize <= ipa.count {
+            let comp = ipa.subdata(in: dataStart..<(dataStart + compSize))
+            var plain: Data?
+            if method == 0 { plain = comp }
+            if method == 8 {
+                var dst = [UInt8](repeating: 0, count: 1_048_576)
+                let n = comp.withUnsafeBytes { src in
+                    compression_decode_buffer(&dst, dst.count,
+                        src.baseAddress!.assumingMemoryBound(to: UInt8.self),
+                        comp.count, nil, COMPRESSION_ZLIB)
+                }
+                if n > 0 { plain = Data(dst[0..<n]) }
+            }
+            if let plain,
+               let dict = try? PropertyListSerialization.propertyList(
+                   from: plain, format: nil) as? [String: Any] {
+                return dict["CFBundleIdentifier"] as? String
+            }
+            return nil
+        }
+        if compSize == 0 && (u16(6) & 0x08) != 0 { break } // data descriptor, give up
+        pos = dataStart + compSize
+    }
+    return nil
+}
+
+func stage2DocumentsURL(_ name: String) -> URL {
+    FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent(name)
+}
+
+func runStage2Install() {
+    guard ProbeLog.shared.beginRunIfIdle() else { return }
+    defer { ProbeLog.shared.finishRun() }
+    s2log("=== STAGE2 INSTALL ===")
+    do {
+        let pairingURL = stage2DocumentsURL("pairing.plist")
+        let ipaURL = stage2DocumentsURL("test.ipa")
+        guard FileManager.default.fileExists(atPath: pairingURL.path) else {
+            throw Stage2Error.msg("no pairing.plist imported yet")
+        }
+        guard FileManager.default.fileExists(atPath: ipaURL.path) else {
+            throw Stage2Error.msg("no test.ipa imported yet")
+        }
+        let pairing = try loadPairing(pairingURL)
+        let ipa = try Data(contentsOf: ipaURL)
+        let bundleID = ipaBundleID(ipa)
+        s2log("pairing HostID=\(pairing.hostID) ipa bytes=\(ipa.count) bundle=\(bundleID ?? "?")")
+        let lockdown = try S2Lockdown(pairing: pairing)
+        let afcConn = try lockdown.startService("com.apple.afc")
+        try S2AFC(afcConn).upload(ipa, to: "PublicStaging/idevice.ipa")
+        let proxy = try lockdown.startService("com.apple.mobile.installation_proxy")
+        var options: [String: Any] = [:]
+        if let bundleID { options["CFBundleIdentifier"] = bundleID }
+        try s2SendPlist(proxy, [
+            "Command": "Install", "ClientOptions": options,
+            "PackagePath": "PublicStaging/idevice.ipa",
+        ])
+        while true {
+            let resp = try s2ReadPlist(proxy)
+            s2log("install resp: \(resp)")
+            if let err = resp["Error"] {
+                throw Stage2Error.msg("Install Error=\(err) \(resp["ErrorDescription"] ?? "")")
+            }
+            if (resp["Status"] as? String) == "Complete" {
+                s2log("=== STAGE2 INSTALL COMPLETE ===")
+                return
+            }
+        }
+    } catch {
+        s2log("STAGE2 FAILED: \(error)")
+    }
+}
+
+var stage2PickerTarget = "pairing.plist"
+
+extension ProbeViewController: UIDocumentPickerDelegate {
+    @objc func handleImportPairing() { pickFile(target: "pairing.plist") }
+    @objc func handleImportIPA() { pickFile(target: "test.ipa") }
+    @objc func handleInstallStage2() {
+        DispatchQueue.global(qos: .userInitiated).async { runStage2Install() }
+    }
+    func pickFile(target: String) {
+        stage2PickerTarget = target
+        let types: [UTType] = target.hasSuffix(".ipa")
+            ? [UTType(filenameExtension: "ipa") ?? .data]
+            : [UTType(filenameExtension: "plist") ?? .data, .data]
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
+        picker.delegate = self
+        present(picker, animated: true)
+    }
+    func documentPicker(_ controller: UIDocumentPickerViewController,
+                        didPickDocumentsAt urls: [URL]) {
+        guard let src = urls.first else { return }
+        let dst = stage2DocumentsURL(stage2PickerTarget)
+        do {
+            if FileManager.default.fileExists(atPath: dst.path) {
+                try FileManager.default.removeItem(at: dst)
+            }
+            try FileManager.default.copyItem(at: src, to: dst)
+            let size = (try? FileManager.default.attributesOfItem(
+                atPath: dst.path)[.size] as? NSNumber)?.intValue ?? -1
+            ProbeLog.shared.log("S2 imported \(stage2PickerTarget) bytes=\(size)")
+        } catch {
+            ProbeLog.shared.log("S2 import failed: \(error)")
+        }
     }
 }
