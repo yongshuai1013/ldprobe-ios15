@@ -10,7 +10,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build unsigned
         run: |
-          xcodebuild -project poc/LDProbe.xcodeproj -target LDProbe -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO IPHONEOS_DEPLOYMENT_TARGET=15.0
+          xcodebuild -project poc/LDProbe.xcodeproj -scheme LDProbe -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO IPHONEOS_DEPLOYMENT_TARGET=15.0
       - name: Package IPA
         run: |
           APP=$(find build -name 'LDProbe.app' -type d | head -1)
