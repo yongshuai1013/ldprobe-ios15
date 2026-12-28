@@ -1505,7 +1505,7 @@ extension S2Conn {
             throw Stage2Error.msg("TLS handshake status=\(status)")
         }
         ssl = ctx
-        var negotiated = SSLProtocol.unknown
+        var negotiated = SSLProtocol.SSLProtocolUnknown
         _ = SSLGetNegotiatedProtocolVersion(ctx, &negotiated)
         s2log("TLS handshake OK version=\(negotiated)")
     }
