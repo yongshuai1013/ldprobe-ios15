@@ -1178,7 +1178,55 @@ func makeIdentity(_ p: Pairing) throws -> SecIdentity {
     } else {
         s2log("SecIdentityCreateWithCertificate symbol missing, trying PKCS12")
     }
-    return try identityViaPKCS12(p)
+    do {
+        return try identityViaPKCS12(p)
+    } catch {
+        s2log("PKCS12 identity failed (\(error)), trying keychain")
+        return try identityViaKeychain(cert: cert, key: key, certDER: p.hostCertDER)
+    }
+}
+
+// Fallback: put cert+key in the keychain under one label, then query
+// kSecClassIdentity and match by certificate DER.
+func identityViaKeychain(cert: SecCertificate, key: SecKey, certDER: Data) throws -> SecIdentity {
+    let label = "ldprobe-host"
+    for cls in [kSecClassIdentity, kSecClassCertificate, kSecClassKey] {
+        SecItemDelete([kSecClass as String: cls,
+                       kSecAttrLabel as String: label] as CFDictionary)
+    }
+    var keyStatus = SecItemAdd([
+        kSecClass as String: kSecClassKey,
+        kSecValueRef as String: key,
+        kSecAttrLabel as String: label,
+        kSecAttrApplicationTag as String: Data(label.utf8),
+    ] as CFDictionary, nil)
+    s2log("keychain add key status=\(keyStatus)")
+    if keyStatus == errSecDuplicateItem { keyStatus = errSecSuccess }
+    let certStatus = SecItemAdd([
+        kSecClass as String: kSecClassCertificate,
+        kSecValueRef as String: cert,
+        kSecAttrLabel as String: label,
+    ] as CFDictionary, nil)
+    s2log("keychain add cert status=\(certStatus)")
+    var result: CFTypeRef?
+    let qStatus = SecItemCopyMatching([
+        kSecClass as String: kSecClassIdentity,
+        kSecMatchLimit as String: kSecMatchLimitAll,
+        kSecReturnRef as String: true,
+    ] as CFDictionary, &result)
+    s2log("keychain identity query status=\(qStatus)")
+    if qStatus == errSecSuccess, let list = result as? [SecIdentity] {
+        s2log("keychain identities=\(list.count)")
+        for identity in list {
+            var c: SecCertificate?
+            if SecIdentityCopyCertificate(identity, &c) == errSecSuccess, let c,
+               (SecCertificateCopyData(c) as Data) == certDER {
+                s2log("identity via keychain")
+                return identity
+            }
+        }
+    }
+    throw Stage2Error.msg("keychain identity failed addKey=\(keyStatus) addCert=\(certStatus) query=\(qStatus)")
 }
 
 func derTLV(_ tag: UInt8, _ content: Data) -> Data {
@@ -1323,11 +1371,30 @@ func identityViaPKCS12(_ p: Pairing) throws -> SecIdentity {
     let options: [String: Any] = [kSecImportExportPassphrase as String: passphrase]
     var items: CFArray?
     let status = SecPKCS12Import(pfx as CFData, options as CFDictionary, &items)
-    guard status == errSecSuccess, let list = items as? [[String: Any]],
-          let identity = list.first?[kSecImportItemIdentity as String]
-    else { throw Stage2Error.msg("SecPKCS12Import status=\(status)") }
-    s2log("identity via PKCS12 import")
-    return identity as! SecIdentity
+    // status==0 with no identity seen on device: parse via NSArray/
+    // NSDictionary directly; bridging CFArray of CFDictionary (holding
+    // SecIdentity CF values) to [[String: Any]] can fail wholesale.
+    guard status == errSecSuccess, let list = items as NSArray? else {
+        throw Stage2Error.msg("SecPKCS12Import status=\(status) items=\(items == nil ? "nil" : "non-nil")")
+    }
+    s2log("PKCS12 import ok items=\(list.count)")
+    for (i, raw) in list.enumerated() {
+        guard let dict = raw as? NSDictionary else {
+            s2log("PKCS12 item \(i) not a dict: \(type(of: raw))")
+            continue
+        }
+        let keys = dict.allKeys.map { "\($0)" }.joined(separator: ",")
+        s2log("PKCS12 item \(i) keys=[\(keys)]")
+        if let obj = dict.object(forKey: kSecImportItemIdentity as String) {
+            let cf = obj as CFTypeRef
+            s2log("PKCS12 item \(i) identity typeID=\(CFGetTypeID(cf)) want=\(SecIdentityGetTypeID())")
+            if CFGetTypeID(cf) == SecIdentityGetTypeID() {
+                s2log("identity via PKCS12 import")
+                return cf as! SecIdentity
+            }
+        }
+    }
+    throw Stage2Error.msg("SecPKCS12Import status=0 but no identity in \(list.count) item(s)")
 }
 
 final class S2Conn {
