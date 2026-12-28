@@ -1505,11 +1505,13 @@ extension S2Conn {
             throw Stage2Error.msg("TLS handshake status=\(status)")
         }
         ssl = ctx
-        s2log("TLS handshake OK")
+        var negotiated = SSLProtocol.unknown
+        _ = SSLGetNegotiatedProtocolVersion(ctx, &negotiated)
+        s2log("TLS handshake OK version=\(negotiated)")
     }
 }
 
-func s2Connect(port: UInt16) throws -> S2Conn {
+func s2Connect(port: UInt16, label: String = "") throws -> S2Conn {
     let en0 = readInterfaces().first {
         $0.family == AF_INET && $0.name == "en0" && $0.isUp
     }
@@ -1543,6 +1545,10 @@ func s2Connect(port: UInt16) throws -> S2Conn {
         throw Stage2Error.msg("connect \(dest):\(port) errno=\(e)")
     }
     s2log("connected \(dest):\(port) via lo0")
+    // Measurement: source shape afcd/lockdownd actually see. No source
+    // bind was set, only IPV6_BOUND_IF=lo0, so local may not be en0 IP.
+    s2log("sock \(label) local=\(socketAddressName(fd, peer: false)) "
+        + "peer=\(socketAddressName(fd, peer: true))")
     return S2Conn(fd: fd)
 }
 
@@ -1573,7 +1579,7 @@ final class S2Lockdown {
     init(pairing: Pairing) throws {
         self.pairing = pairing
         self.identity = try makeIdentity(pairing)
-        self.conn = try s2Connect(port: 62078)
+        self.conn = try s2Connect(port: 62078, label: "lockdown")
         try s2SendPlist(conn, ["Request": "QueryType", "Label": "LDProbe"])
         let qt = try s2ReadPlist(conn)
         s2log("QueryType -> \(qt["Type"] ?? qt)")
@@ -1599,7 +1605,7 @@ final class S2Lockdown {
         }
         let ssl = (resp["EnableServiceSSL"] as? Bool) ?? false
         s2log("StartService \(name) port=\(port) ssl=\(ssl)")
-        let svc = try s2Connect(port: port)
+        let svc = try s2Connect(port: port, label: name)
         if ssl { try svc.startTLS(identity: identity, rootCertDER: pairing.rootCertDER) }
         return svc
     }
@@ -1649,6 +1655,19 @@ final class S2AFC {
             if code != 0 { throw Stage2Error.msg("AFC status=\(code) op=\(op)") }
         }
         return (rop, rhp, rpay)
+    }
+
+    // Measurement first packet: GetDeviceInfo (op 11) instead of
+    // MakeDir. If this also drops with -9806, the rejection is at
+    // connection level (peer/cert), not MakeDir path shape.
+    func getDeviceInfo() throws {
+        let resp = try packet(op: 11, headerPayload: Data())
+        let body = resp.headerPayload + resp.payload
+        let fields = body.split(separator: 0).prefix(8).map {
+            String(data: Data($0), encoding: .utf8) ?? "?"
+        }
+        s2log("AFC GetDeviceInfo ok rop=\(resp.op) bytes=\(body.count) "
+            + "fields=\(fields.joined(separator: "|"))")
     }
 
     func upload(_ data: Data, to path: String) throws {
@@ -1761,7 +1780,38 @@ func runStage2Install() {
         s2log("pairing HostID=\(pairing.hostID) ipa bytes=\(ipa.count) bundle=\(bundleID ?? "?")")
         let lockdown = try S2Lockdown(pairing: pairing)
         let afcConn = try lockdown.startService("com.apple.afc")
-        try S2AFC(afcConn).upload(ipa, to: "PublicStaging/idevice.ipa")
+        let afc = S2AFC(afcConn)
+        var afcProbeError: String?
+        do {
+            try afc.getDeviceInfo()
+        } catch {
+            afcProbeError = "\(error)"
+            s2log("AFC GetDeviceInfo FAILED: \(error) "
+                + "(continuing to installation_proxy contrast)")
+        }
+        // Contrast: same peer/cert shape against another service.
+        // Proxy replies + AFC drops = afcd-specific; both drop =
+        // every service rejects this self-peer connection shape.
+        do {
+            let probe = try lockdown.startService(
+                "com.apple.mobile.installation_proxy")
+            var probeOptions: [String: Any] = [:]
+            if let bundleID { probeOptions["CFBundleIdentifier"] = bundleID }
+            try s2SendPlist(probe, ["Command": "Lookup",
+                                    "ClientOptions": probeOptions])
+            let resp = try s2ReadPlist(probe)
+            let keys = resp.keys.sorted().joined(separator: ",")
+            let count = (resp["LookupResult"] as? [String: Any])?.count ?? -1
+            s2log("proxy Lookup contrast ok keys=[\(keys)] "
+                + "error=\(resp["Error"] ?? "none") lookupCount=\(count)")
+        } catch {
+            s2log("proxy Lookup contrast FAILED: \(error)")
+        }
+        if let afcProbeError {
+            throw Stage2Error.msg("AFC first packet (GetDeviceInfo) "
+                + "failed: \(afcProbeError); see proxy contrast above")
+        }
+        try afc.upload(ipa, to: "PublicStaging/idevice.ipa")
         let proxy = try lockdown.startService("com.apple.mobile.installation_proxy")
         var options: [String: Any] = [:]
         if let bundleID { options["CFBundleIdentifier"] = bundleID }
