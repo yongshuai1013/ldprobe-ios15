@@ -1622,7 +1622,11 @@ final class S2AFC {
             var le = v.littleEndian
             head.append(Data(bytes: &le, count: 8))
         }
-        try conn.writeAll(head + headerPayload + payload)
+        do {
+            try conn.writeAll(head + headerPayload + payload)
+        } catch {
+            throw Stage2Error.msg("AFC op=\(op) write: \(error)")
+        }
         let rhead = try conn.readExact(40)
         func u64(_ off: Int) -> UInt64 {
             rhead.withUnsafeBytes {
@@ -1648,11 +1652,20 @@ final class S2AFC {
     }
 
     func upload(_ data: Data, to path: String) throws {
-        _ = try? packet(op: 9, headerPayload: Data("PublicStaging".utf8)) // MakeDir
+        // AFC paths are NUL-terminated C strings in the header payload
+        // (libimobiledevice sends strlen(path)+1). Without the NUL,
+        // afcd drops the connection after MakeDir and the failure only
+        // surfaces as SSLWrite -9806 on the next packet (FileOpen).
+        do {
+            _ = try packet(op: 9, headerPayload: Data("PublicStaging\0".utf8)) // MakeDir
+            s2log("AFC MakeDir PublicStaging ok")
+        } catch {
+            s2log("AFC MakeDir PublicStaging: \(error) (continuing)")
+        }
         var openPayload = Data()
         var mode = UInt64(3).littleEndian // WrOnly
         openPayload.append(Data(bytes: &mode, count: 8))
-        openPayload.append(Data(path.utf8))
+        openPayload.append(Data((path + "\0").utf8))
         let opened = try packet(op: 13, headerPayload: openPayload) // FileOpen
         guard opened.headerPayload.count >= 8 else {
             throw Stage2Error.msg("AFC FileOpen no fd")
@@ -1665,7 +1678,7 @@ final class S2AFC {
         let fdData = Data(bytes: &fdLE, count: 8)
         var offset = 0
         while offset < data.count {
-            let chunk = data.subdata(in: offset..<min(offset + 1_048_576, data.count))
+            let chunk = data.subdata(in: offset..<min(offset + 65_536, data.count))
             _ = try packet(op: 16, headerPayload: fdData, payload: chunk) // Write
             offset += chunk.count
             s2log("AFC uploaded \(offset)/\(data.count)")
