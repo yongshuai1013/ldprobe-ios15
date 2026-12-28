@@ -1163,7 +1163,10 @@ func makeIdentity(_ p: Pairing) throws -> SecIdentity {
     // Private but long-standing: SecIdentityCreateWithCertificate
     typealias Fn = @convention(c) (CFAllocator?, SecCertificate, SecKey,
         UnsafeMutablePointer<SecIdentity?>) -> OSStatus
-    if let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "SecIdentityCreateWithCertificate") {
+    let secHandle = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_NOW)
+    let sym = secHandle.flatMap { dlsym($0, "SecIdentityCreateWithCertificate") }
+        ?? dlsym(UnsafeMutableRawPointer(bitPattern: -2), "SecIdentityCreateWithCertificate")
+    if let sym {
         let fn = unsafeBitCast(sym, to: Fn.self)
         var identity: SecIdentity?
         let status = fn(nil, cert, key, &identity)
@@ -1197,6 +1200,92 @@ func derOID(_ bytes: [UInt8]) -> Data { derTLV(0x06, Data(bytes)) }
 func derSeq(_ parts: [Data]) -> Data { derTLV(0x30, parts.reduce(Data(), +)) }
 func derCtx0(_ inner: Data) -> Data { derTLV(0xa0, inner) }
 
+func sha1(_ data: Data) -> Data {
+    var h: [UInt32] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0]
+    var msg = [UInt8](data)
+    let bitLen = UInt64(msg.count) * 8
+    msg.append(0x80)
+    while msg.count % 64 != 56 { msg.append(0) }
+    for i in (0..<8).reversed() { msg.append(UInt8((bitLen >> UInt64(i * 8)) & 0xff)) }
+    func rol(_ x: UInt32, _ n: UInt32) -> UInt32 { (x << n) | (x >> (32 - n)) }
+    for chunkStart in stride(from: 0, to: msg.count, by: 64) {
+        var w = [UInt32](repeating: 0, count: 80)
+        for i in 0..<16 {
+            let j = chunkStart + i * 4
+            w[i] = UInt32(msg[j]) << 24 | UInt32(msg[j + 1]) << 16
+                | UInt32(msg[j + 2]) << 8 | UInt32(msg[j + 3])
+        }
+        for i in 16..<80 { w[i] = rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1) }
+        var (a, b, c, d, e) = (h[0], h[1], h[2], h[3], h[4])
+        for i in 0..<80 {
+            let (f, k): (UInt32, UInt32)
+            switch i {
+            case 0..<20: (f, k) = ((b & c) | (~b & d), 0x5a827999)
+            case 20..<40: (f, k) = (b ^ c ^ d, 0x6ed9eba1)
+            case 40..<60: (f, k) = ((b & c) | (b & d) | (c & d), 0x8f1bbcdc)
+            default: (f, k) = (b ^ c ^ d, 0xca62c1d6)
+            }
+            let tmp = rol(a, 5) &+ f &+ e &+ k &+ w[i]
+            (e, d, c, b, a) = (d, c, rol(b, 30), a, tmp)
+        }
+        h[0] = h[0] &+ a; h[1] = h[1] &+ b; h[2] = h[2] &+ c
+        h[3] = h[3] &+ d; h[4] = h[4] &+ e
+    }
+    var out = Data()
+    for v in h { for i in (0..<4).reversed() { out.append(UInt8((v >> UInt32(i * 8)) & 0xff)) } }
+    return out
+}
+
+func hmacSHA1(key: Data, data: Data) -> Data {
+    var k = [UInt8](key)
+    if k.count > 64 { k = [UInt8](sha1(Data(k))) }
+    k += [UInt8](repeating: 0, count: 64 - k.count)
+    let ipad = Data(k.map { $0 ^ 0x36 })
+    let opad = Data(k.map { $0 ^ 0x5c })
+    return sha1(opad + sha1(ipad + data))
+}
+
+// PKCS#12 KDF (RFC 7292 B.2), SHA-1, for the MAC key (ID=3)
+func pkcs12KDF(password: String, salt: Data, iterations: Int, keyLen: Int) -> Data {
+    let v = 64, u = 20
+    let d = Data(repeating: 3, count: v)
+    func expand(_ src: Data) -> Data {
+        if src.isEmpty { return Data() }
+        let total = v * ((src.count + v - 1) / v)
+        var out = Data()
+        while out.count < total { out.append(src) }
+        return out.prefix(total)
+    }
+    var pwd = Data()
+    for unit in password.utf16 { pwd.append(UInt8(unit >> 8)); pwd.append(UInt8(unit & 0xff)) }
+    pwd.append(contentsOf: [0, 0])
+    var iData = expand(salt) + expand(pwd)
+    var out = Data()
+    let blocks = (keyLen + u - 1) / u
+    for block in 0..<blocks {
+        var a = sha1(d + iData)
+        for _ in 1..<iterations { a = sha1(a) }
+        out.append(a)
+        if block == blocks - 1 { break }
+        var b = Data()
+        while b.count < v { b.append(a) }
+        b = b.prefix(v)
+        // I_j = (I_j + B + 1) mod 2^v per v-byte block
+        var next = Data()
+        for start in stride(from: 0, to: iData.count, by: v) {
+            var blk = [UInt8](iData[start..<(start + v)])
+            var carry = 1
+            for idx in (0..<v).reversed() {
+                let sum = Int(blk[idx]) + Int(b[idx]) + carry
+                blk[idx] = UInt8(sum & 0xff); carry = sum >> 8
+            }
+            next.append(contentsOf: blk)
+        }
+        iData = next
+    }
+    return out.prefix(keyLen)
+}
+
 func identityViaPKCS12(_ p: Pairing) throws -> SecIdentity {
     // OIDs: data 1.2.840.113549.1.7.1, keyBag .12.10.1.1,
     // certBag .12.10.1.3, x509 cert .9.22.1 (all under 1.2.840.113549)
@@ -1204,17 +1293,34 @@ func identityViaPKCS12(_ p: Pairing) throws -> SecIdentity {
     let oidKeyBag = derOID([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x0a, 0x01, 0x01])
     let oidCertBag = derOID([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x0a, 0x01, 0x03])
     let oidX509 = derOID([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x16, 0x01])
-    let keyBag = derSeq([oidKeyBag, derCtx0(p.hostKeyPKCS8)])
+    // localKeyId (1.2.840.113549.1.9.21) shared by key+cert bags so
+    // SecPKCS12Import can pair them into one identity.
+    let oidLocalKeyID = derOID([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x15])
+    let keyID = sha1(p.hostCertDER)
+    let bagAttrs = derTLV(0x31, derSeq([oidLocalKeyID, derTLV(0x31, derTLV(0x04, keyID))]))
+    let keyBag = derSeq([oidKeyBag, derCtx0(p.hostKeyPKCS8), bagAttrs])
     let certBagInner = derSeq([oidX509, derCtx0(derTLV(0x04, p.hostCertDER))])
-    let certBag = derSeq([oidCertBag, derCtx0(certBagInner)])
+    let certBag = derSeq([oidCertBag, derCtx0(certBagInner), bagAttrs])
     let safeContents = derSeq([keyBag, certBag])
     let contentInfo = derSeq([oidData, derCtx0(derTLV(0x04, safeContents))])
     let authSafe = derSeq([contentInfo])
+    // MacData: SecPKCS12Import rejects a PFX with no MAC (-26275).
+    let passphrase = "ldprobe"
+    let salt = Data([0x4c, 0x44, 0x50, 0x72, 0x6f, 0x62, 0x65, 0x31])
+    let iterations = 2048
+    let macKey = pkcs12KDF(password: passphrase, salt: salt,
+                           iterations: iterations, keyLen: 20)
+    let mac = hmacSHA1(key: macKey, data: authSafe)
+    let oidSHA1 = derOID([0x2b, 0x0e, 0x03, 0x02, 0x1a])
+    let digestInfo = derSeq([derSeq([oidSHA1, derTLV(0x05, Data())]), derTLV(0x04, mac)])
+    let macData = derSeq([digestInfo, derTLV(0x04, salt),
+                          derTLV(0x02, Data([UInt8(iterations >> 8), UInt8(iterations & 0xff)]))])
     let pfx = derSeq([
         derTLV(0x02, Data([3])),
         derSeq([oidData, derCtx0(derTLV(0x04, authSafe))]),
+        macData,
     ])
-    let options: [String: Any] = [kSecImportExportPassphrase as String: ""]
+    let options: [String: Any] = [kSecImportExportPassphrase as String: passphrase]
     var items: CFArray?
     let status = SecPKCS12Import(pfx as CFData, options as CFDictionary, &items)
     guard status == errSecSuccess, let list = items as? [[String: Any]],
